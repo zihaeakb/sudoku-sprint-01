@@ -1,4 +1,4 @@
-"""64-Grid Sudoku Sprint — fast pure-Python solver (v4).
+"""64-Grid Sudoku Sprint — fast pure-Python solver (v11).
 
 Reads a batch from /input/<id>.in, writes solutions to /output/<id>.out
 (one run per test case, as the grader invokes it). Locally it also accepts
@@ -7,15 +7,26 @@ Reads a batch from /input/<id>.in, writes solutions to /output/<id>.out
 Method: bitmask propagation of naked singles + hidden singles (a digit
 with exactly one place left in a row/column/box), then MRV backtracking
 with copy-on-branch. The MRV pick is fused into the hidden-single stats
-pass, so no separate scan is needed. Hot globals are bound as default
-arguments (locals are much faster than global lookups in tight loops).
-No third-party modules, no lookup tables beyond the small tables below.
+pass, so no separate scan is needed. Branching: MRV with a
+lowest-unit-fill degree tie-break, values tried most-constraining
+first (ranked by how many 2-candidate peers contain them). Hidden
+singles are skipped once <=32 cells are empty (measured optimum).
+Hot globals are bound as default arguments (locals are much faster
+than global lookups in tight loops). No third-party modules; only
+small lookup tables (POPCNT, DIGIT) below.
 """
 
 import os
 import sys
 
 FULL = 0x1FF  # nine candidate bits
+
+# popcount for 9-bit masks (list lookup beats the int.bit_count call)
+POPCNT = [bin(i).count('1') for i in range(512)]
+# single-bit mask -> digit (1..9); 0 unused
+DIGIT = [0] * 512
+for _d in range(1, 10):
+    DIGIT[1 << (_d - 1)] = _d
 
 # cell -> (row, col, box)
 RCB = tuple((i // 9, i % 9, (i // 27) * 3 + (i % 9) // 3) for i in range(81))
@@ -30,13 +41,31 @@ UNITS = tuple(
     for br in range(3) for bc in range(3)
 )
 
+# Peers of each cell: the 20 other cells sharing its row, column or box.
+_PEERS = []
+for _i in range(81):
+    _r, _c = _i // 9, _i % 9
+    _b = (_r // 3) * 3 + _c // 3
+    _s = set()
+    for _k in range(9):
+        _s.add(_r * 9 + _k)
+        _s.add(_k * 9 + _c)
+    for _dr in range(3):
+        for _dc in range(3):
+            _s.add((_b // 3 * 3 + _dr) * 9 + (_b % 3) * 3 + _dc)
+    _s.discard(_i)
+    _PEERS.append(tuple(_s))
+PEERS = tuple(_PEERS)
+
+LCV_ASC = False  # most-constraining value first (measured faster than least-first)
+
 # Below this many empty cells, hidden singles never change the search
 # tree on the practice sets (measured), so skip the stats pass there
 # and take the cheap MRV-only scan instead.
-HIDDEN_MIN_EMPTIES = 16
+HIDDEN_MIN_EMPTIES = 32
 
 
-def _mrv_scan(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL):
+def _mrv_scan(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL, _POPCNT=POPCNT):
     """Cheapest MRV pick: candidate count only, no hidden-single stats."""
     best_idx = -1
     best_cand = 0
@@ -45,7 +74,7 @@ def _mrv_scan(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL):
         c = empt[idx]
         r, cc, b = _RCB[c]
         cand = _FULL & ~(rm[r] | cm[cc] | bm[b])
-        cnt = cand.bit_count()
+        cnt = _POPCNT[cand]
         if cnt < best_count:
             best_count = cnt
             best_idx = idx
@@ -55,7 +84,7 @@ def _mrv_scan(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL):
     return best_idx, best_cand
 
 
-def _propagate(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL, _UNITS=UNITS):
+def _propagate(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL, _UNITS=UNITS, _POPCNT=POPCNT, _DIGIT=DIGIT):
     """Naked (+ hidden) singles to fixpoint. `empt` trimmed in place.
 
     Returns (True, best_idx, best_cand): the MRV cell's index into `empt`
@@ -65,6 +94,7 @@ def _propagate(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL, _UNITS=UNITS):
     Cells assigned by hidden singles stay in `empt` until the next naked
     pass, which drops them (grid[c] check).
     """
+    _fill = None
     while True:
         n = len(empt)
         changed = True
@@ -82,7 +112,7 @@ def _propagate(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL, _UNITS=UNITS):
                 if not cand:
                     return False, -1, 0
                 if cand & (cand - 1) == 0:
-                    grid[c] = cand.bit_length()
+                    grid[c] = _DIGIT[cand]
                     rm[r] |= cand
                     cm[cc] |= cand
                     bm[b] |= cand
@@ -102,6 +132,11 @@ def _propagate(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL, _UNITS=UNITS):
         best_idx = -1
         best_cand = 0
         best_count = 10
+        best_deg = 99
+        if _fill is None:
+            _fill = [_POPCNT[v] for v in rm] + \
+                    [_POPCNT[v] for v in cm] + \
+                    [_POPCNT[v] for v in bm]
         for idx in range(len(empt)):
             c = empt[idx]
             r, cc, b = _RCB[c]
@@ -114,11 +149,18 @@ def _propagate(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL, _UNITS=UNITS):
             u = 18 + b
             twice[u] |= once[u] & m
             once[u] |= m
-            cnt = m.bit_count()
+            cnt = _POPCNT[m]
             if cnt < best_count:
                 best_count = cnt
                 best_idx = idx
                 best_cand = m
+                best_deg = _fill[r] + _fill[9 + cc] + _fill[18 + b]
+            elif cnt == best_count:
+                _deg = _fill[r] + _fill[9 + cc] + _fill[18 + b]
+                if _deg < best_deg:
+                    best_deg = _deg
+                    best_idx = idx
+                    best_cand = m
         assigned = False
         for u in range(27):
             if u < 9:
@@ -140,7 +182,7 @@ def _propagate(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL, _UNITS=UNITS):
                     r, cc, b = _RCB[c]
                     m = _FULL & ~(rm[r] | cm[cc] | bm[b])
                     if m & bit:
-                        grid[c] = bit.bit_length()
+                        grid[c] = _DIGIT[bit]
                         rm[r] |= bit
                         cm[cc] |= bit
                         bm[b] |= bit
@@ -152,7 +194,7 @@ def _propagate(grid, rm, cm, bm, empt, _RCB=RCB, _FULL=FULL, _UNITS=UNITS):
             return True, best_idx, best_cand
 
 
-def _search(grid, rm, cm, bm, empt):
+def _search(grid, rm, cm, bm, empt, _FULL=FULL, _PEERS=PEERS, _RCB=RCB, _POPCNT=POPCNT):
     """Propagate, then branch on the MRV cell _propagate already picked."""
     ok, best_idx, best_cand = _propagate(grid, rm, cm, bm, empt)
     if not ok:
@@ -165,11 +207,33 @@ def _search(grid, rm, cm, bm, empt):
     rest[best_idx] = rest[-1]
     rest.pop()
     m = best_cand
-    while m:
-        bit = m & -m
-        m ^= bit
+    if m & (m - 1):
+        # LCV: rank candidate values by how many empty peers contain
+        # them; try the least (or most) constraining first.
+        _peer_cands = []
+        for _p in _PEERS[c]:
+            if not grid[_p]:
+                _r2, _cc2, _b2 = _RCB[_p]
+                _m = _FULL & ~(rm[_r2] | cm[_cc2] | bm[_b2])
+                if _POPCNT[_m] == 2:
+                    _peer_cands.append(_m)
+        _scored = []
+        _mm = m
+        while _mm:
+            _bit = _mm & -_mm
+            _mm ^= _bit
+            _cnt = 0
+            for _pc in _peer_cands:
+                if _pc & _bit:
+                    _cnt += 1
+            _scored.append((_cnt, _bit))
+        _scored.sort(reverse=not LCV_ASC)
+        _order = [_b for _, _b in _scored]
+    else:
+        _order = [m]
+    for bit in _order:
         g2 = grid[:]
-        g2[c] = bit.bit_length()
+        g2[c] = DIGIT[bit]
         r2 = rm[:]
         r2[r] |= bit
         c2 = cm[:]
