@@ -232,7 +232,9 @@ def main(argv):
         names = os.listdir(in_dir)
         name = names[0]
         in_path = os.path.join(in_dir, name)
-        out_path = os.path.join(out_dir, name)
+        # The answer file is <id>.out for input <id>.in.
+        out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
+        out_path = os.path.join(out_dir, out_name)
     with open(in_path, "rb") as f:
         data = f.read()
     result = solve_batch(data)
