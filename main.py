@@ -224,11 +224,15 @@ def main(argv):
     if len(argv) >= 3:
         in_path, out_path = argv[1], argv[2]
     else:
-        # Grader layout: the only file in /input, same id out to /output.
-        names = os.listdir("/input")
+        # Grader layout: the only file in the input dir, same id out to
+        # the output dir. Under the process driver the mounts are
+        # stand-in env vars; under docker they are /input and /output.
+        in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+        names = os.listdir(in_dir)
         name = names[0]
-        in_path = os.path.join("/input", name)
-        out_path = os.path.join("/output", name)
+        in_path = os.path.join(in_dir, name)
+        out_path = os.path.join(out_dir, name)
     with open(in_path, "rb") as f:
         data = f.read()
     result = solve_batch(data)
